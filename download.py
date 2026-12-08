@@ -381,7 +381,7 @@ class Controller:
         )
 
 
-def download_history(max_docs, max_days, minutes):
+def download_batch(max_docs, max_days, minutes):
     """Fetch original filings only. Parsed documents and daily cursors are independent."""
     started = time.monotonic()
     deadline = started + minutes * 60 - 30
@@ -413,7 +413,25 @@ def download_history(max_docs, max_days, minutes):
             requests=client.requests,
             elapsed_seconds=round(time.monotonic() - started, 2),
         )
-        return 1 if ctl.failures else 0
+        return ctl.docs, ctl.list_days, ctl.failures, ctl.outage
+
+
+def download_history(max_docs, max_days, minutes, until=None):
+    if until is None:
+        _, _, failures, _ = download_batch(max_docs, max_days, minutes)
+        return int(bool(failures))
+
+    while (remaining := until - time.time()) > 60:
+        docs, days, failures, outage = download_batch(max_docs, max_days, min(minutes, remaining / 60))
+        if outage:
+            return 1
+        if docs == 0 and days == 0:
+            if failures:
+                return 1
+            with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+                print("exhausted=true", file=output)
+            break
+    return 0
 
 
 if __name__ == "__main__":
@@ -423,6 +441,7 @@ if __name__ == "__main__":
     parser.add_argument("--max-docs", type=int, default=500)
     parser.add_argument("--max-days", type=int, default=100)
     parser.add_argument("--minutes", type=int, default=25)
+    parser.add_argument("--until", type=int, default=None)
     args = parser.parse_args()
     if not (
         1 <= args.max_docs <= 1000
@@ -431,7 +450,7 @@ if __name__ == "__main__":
     ):
         parser.error("Use 1–1000 documents/days and 1–80 minutes.")
     try:
-        status = download_history(args.max_docs, args.max_days, args.minutes)
+        status = download_history(args.max_docs, args.max_days, args.minutes, args.until)
     except ProviderResponseError as exc:
         print("EDINET rejected the archive request:", str(exc), flush=True)
         status = 1
