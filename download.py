@@ -26,7 +26,7 @@ from edinet import (
     ProviderResponseError,
     eligible,
 )
-from storage import Remote
+from storage import Remote, RetryableSnapshotError, SnapshotError
 
 ENGINE_VERSION = 1
 TERMINAL = {"unavailable", "parse_failed", "retry_exhausted", "invalid_request"}
@@ -454,8 +454,23 @@ def download_history(max_docs, max_days, minutes, until=None):
         _, _, failures, _ = download_batch(max_docs, max_days, minutes)
         return int(bool(failures))
 
+    retry_delay = 5
+    last_publish_error = None
     while (remaining := until - time.time()) > 60:
-        docs, days, failures, outage = download_batch(max_docs, max_days, min(minutes, remaining / 60))
+        try:
+            docs, days, failures, outage = download_batch(
+                max_docs, max_days, min(minutes, remaining / 60)
+            )
+        except RetryableSnapshotError as exc:
+            # Each new batch opens the current R2 checkpoint and skips committed archives.
+            last_publish_error = exc
+            wait_seconds = min(retry_delay, max(0, until - time.time() - 60))
+            emit("restart_from_r2", reason=str(exc), wait_seconds=wait_seconds)
+            time.sleep(wait_seconds)
+            retry_delay = min(60, retry_delay * 2)
+            continue
+        retry_delay = 5
+        last_publish_error = None
         if outage:
             return 1
         if docs == 0 and days == 0:
@@ -464,6 +479,8 @@ def download_history(max_docs, max_days, minutes, until=None):
             with open(os.environ["GITHUB_OUTPUT"], "a") as output:
                 print("exhausted=true", file=output)
             break
+    if last_publish_error is not None:
+        raise last_publish_error
     return 0
 
 
@@ -484,6 +501,9 @@ if __name__ == "__main__":
         parser.error("Use 1–1000 documents/days and 1–80 minutes.")
     try:
         status = download_history(args.max_docs, args.max_days, args.minutes, args.until)
+    except SnapshotError as exc:
+        print("R2 checkpoint publication failed:", str(exc), flush=True)
+        status = 1
     except ProviderResponseError as exc:
         print("EDINET rejected the archive request:", str(exc), flush=True)
         status = 1

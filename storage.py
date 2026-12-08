@@ -1,15 +1,50 @@
 import json
 import os
+import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 
 import boto3
 from botocore.config import Config
-from botocore.exceptions import ClientError
+from botocore.exceptions import (
+    ClientError, ConnectionClosedError, ConnectTimeoutError, EndpointConnectionError,
+    ReadTimeoutError, ResponseStreamingError,
+)
 
 from common import atomic, canonical, digest, now
 
 PREFIX = "japan-swing/edinet/v1"
+
+
+class SnapshotError(RuntimeError):
+    """Safe to log; contains no endpoint, response text or credentials."""
+
+
+class RetryableSnapshotError(SnapshotError):
+    pass
+
+
+R2_ERRORS = (
+    ClientError, ConnectionClosedError, ConnectTimeoutError, EndpointConnectionError,
+    ReadTimeoutError, ResponseStreamingError,
+)
+
+
+def snapshot_error(exc, operation):
+    if isinstance(exc, ClientError):
+        status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode", 0)
+        code = str(exc.response.get("Error", {}).get("Code", "Unknown"))
+        safe_code = code if code.isalnum() and len(code) <= 64 else "Unknown"
+        detail = f"{operation} HTTP {status} {safe_code}"
+        if status not in (408, 409, 412, 429) and not 500 <= status < 600 and code not in (
+            "RequestTimeout", "SlowDown", "Throttling", "ThrottlingException",
+            "OperationAborted", "ConditionalRequestConflict", "PreconditionFailed",
+        ):
+            return SnapshotError(detail)
+    else:
+        detail = f"{operation} {type(exc).__name__}"
+    return RetryableSnapshotError(detail)
 
 
 class Storage:
@@ -96,6 +131,37 @@ class Remote(Storage):
         if self.baseline.get(relative) != sha and sha not in self.staged:
             self.staged[sha] = self.upload_pool.submit(self.upload_blob, sha, path, relative)
 
+    def publish_latest(self, snapshot, previous_etag):
+        target = {"Bucket": self.bucket, "Key": self.key("latest.json")}
+        condition = {"IfMatch": previous_etag} if previous_etag else {"IfNoneMatch": "*"}
+        for attempt in range(4):
+            try:
+                return self.s3.put_object(**target, Body=snapshot, **condition)["ETag"]
+            except R2_ERRORS as exc:
+                error = snapshot_error(exc, "publish_latest")
+                if not isinstance(error, RetryableSnapshotError):
+                    raise error from None
+
+            # A lost PUT response can mean that our conditional write already succeeded.
+            try:
+                current = self.s3.get_object(**target)
+                with closing(current["Body"]) as body:
+                    if body.read() == snapshot:
+                        return current["ETag"]
+            except R2_ERRORS as exc:
+                read_error = snapshot_error(exc, "read_latest")
+                if not isinstance(read_error, RetryableSnapshotError):
+                    raise read_error from None
+                error = read_error
+            else:
+                if current["ETag"] != previous_etag:
+                    raise RetryableSnapshotError(f"{error}, latest changed, reload required")
+
+            if attempt == 3:
+                raise error
+            print(f"Retrying conditional R2 publication ({attempt + 1}/3): {error}", flush=True)
+            time.sleep(2 ** attempt)
+
     def push(self, changed_paths):
         old = json.loads(self.marker.read_text())
         merged = dict(old["files"])
@@ -131,22 +197,13 @@ class Remote(Storage):
             Key=self.key("snapshots/" + digest(snapshot) + ".json"),
             Body=snapshot,
         )
-        condition = {"IfMatch": old["etag"]} if old["etag"] else {"IfNoneMatch": "*"}
-        try:
-            r = self.s3.put_object(
-                Bucket=self.bucket,
-                Key=self.key("latest.json"),
-                Body=snapshot,
-                **condition,
-            )
-        except ClientError:
-            raise RuntimeError("snapshot_conflict_or_publish_failure") from None
+        etag = self.publish_latest(snapshot, old["etag"])
         assert all(
             merged.get(p) == h for p, h in old["files"].items() if p.startswith("raw/")
         )
         self.baseline = merged
         self.manifest = json.loads(snapshot)
-        atomic(self.marker, canonical({"etag": r["ETag"], "files": merged}))
+        atomic(self.marker, canonical({"etag": etag, "files": merged}))
         self.staged.clear()
         self.published_blob_bytes += sum(item[2] for item in self.uploaded)
         self.metrics = {"files": len(tasks), "bytes": sum(x[2] for x in self.uploaded)}
