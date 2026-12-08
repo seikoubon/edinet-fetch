@@ -7,6 +7,10 @@ on:
         type: choice
         options: [baseline, r2-16, stage-raw, edinet-3, combined]
         default: baseline
+      five_hours:
+        description: Run once for up to five hours in one job
+        type: boolean
+        default: false
       eight_hours:
         description: Run once for up to eight hours across two jobs
         type: boolean
@@ -36,16 +40,22 @@ jobs:
   download:
     if: github.ref == 'refs/heads/codex/edinet-two-request-trial'
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ inputs.eight_hours && 255 || 90 }}
+    timeout-minutes: ${{ inputs.five_hours && 315 || inputs.eight_hours && 255 || 90 }}
     outputs:
       end: ${{ steps.clock.outputs.end }}
       exhausted: ${{ steps.fetch.outputs.exhausted }}
     steps: &archive_steps
       - name: Set the acquisition deadline
-        if: inputs.eight_hours
+        if: inputs.five_hours || inputs.eight_hours
         id: clock
+        env:
+          FIVE_HOURS: ${{ inputs.five_hours }}
         run: |
           now=$(date +%s)
+          if [[ "$FIVE_HOURS" == "true" ]]; then
+            echo "EDINET_END=$((now + 18000))" >> "$GITHUB_ENV"
+            exit 0
+          fi
           end=${WINDOW_END:-$((now + 28800))}
           echo "end=$end" >> "$GITHUB_OUTPUT"
           if [[ -z "${WINDOW_END:-}" ]]; then end=$((now + 14400)); fi
