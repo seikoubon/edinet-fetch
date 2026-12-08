@@ -1,5 +1,5 @@
-from concurrent.futures import ThreadPoolExecutor
-from itertools import batched, islice
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from itertools import islice
 
 import argparse
 import gzip
@@ -225,6 +225,8 @@ class Controller:
         )
         self.a = automation_state(lake)
         self.docs = self.list_days = 0
+        self.archive_bytes = 0
+        self.checkpoint_seconds = 0.0
         self.last_publish = time.monotonic()
         self.published_docs = 0
         self.changes = set()
@@ -242,9 +244,11 @@ class Controller:
             or time.monotonic() - self.last_publish >= 120
             or self.docs - self.published_docs >= batch_size
         ):
+            save_start = time.monotonic()
             self.lake.save()
             self.changes.add("state/checkpoint.json.gz")
             self.remote.push(changed_paths=self.changes)
+            self.checkpoint_seconds += time.monotonic() - save_start
             self.changes.clear()
             self.published_docs = self.docs
             self.last_publish = time.monotonic()
@@ -307,16 +311,28 @@ class Controller:
         workers = int(os.environ.get("EDINET_DOWNLOAD_WORKERS", "1"))
         if workers not in (1, 2):
             raise ValueError("Use one or two archive downloads")
+        candidates = islice(self.pending_documents(work), limit)
+        end = min(deadline or self.deadline, self.deadline)
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            for batch in batched(islice(self.pending_documents(work), limit), workers):
-                if time.monotonic() >= min(deadline or self.deadline, self.deadline):
-                    break
-                futures = [pool.submit(self.client.archive, m["docID"]) for m, _, _ in batch]
-                for (m, signature, old), future in zip(batch, futures):
+            pending = {}
+
+            def fill_slots():
+                while len(pending) < workers and time.monotonic() < end:
+                    item = next(candidates, None)
+                    if item is None:
+                        break
+                    pending[pool.submit(self.timed_archive, item[0]["docID"])] = item
+
+            fill_slots()
+            while pending:
+                done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                for future in done:
+                    m, signature, old = pending.pop(future)
                     doc = m["docID"]
                     attempts += 1
                     try:
-                        archive, _ = self.lake.store_archive(m, signature, future.result())
+                        body, seconds = future.result()
+                        archive, _ = self.lake.store_archive(m, signature, body)
                         self.changes.update((archive["path"], archive["metadata_path"]))
                     except ProviderResponseError:
                         raise
@@ -338,11 +354,20 @@ class Controller:
                         if result["reason"] == "transient_http_or_transport_failure":
                             self.outage = True
                             return attempts
+                        fill_slots()
                         continue
+                    self.archive_bytes += len(body)
+                    emit("archive_timing", seconds=round(seconds, 3), size=len(body))
+                    fill_slots()
                     self.docs += 1
                     self.a["doc_outcomes"].pop(doc, None)
                     self.checkpoint()
         return attempts
+
+    def timed_archive(self, doc):
+        start = time.monotonic()
+        body = self.client.archive(doc)
+        return body, time.monotonic() - start
 
     def backfill(self, entries, max_docs, max_days):
         if self.a["phase"] == "daily":
@@ -411,6 +436,8 @@ def download_batch(max_docs, max_days, minutes):
             lists_downloaded=ctl.list_days,
             failures=ctl.failures,
             requests=client.requests,
+            archive_bytes=ctl.archive_bytes,
+            checkpoint_seconds=round(ctl.checkpoint_seconds, 2),
             elapsed_seconds=round(time.monotonic() - started, 2),
         )
         return ctl.docs, ctl.list_days, ctl.failures, ctl.outage
