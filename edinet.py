@@ -3,6 +3,7 @@ import io
 import json
 import re
 import time
+from threading import Lock
 import zipfile
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -63,6 +64,8 @@ class Client:
         if not key:
             raise APIError("missing_edinet_key")
         self.key, self.interval, self.requests, self.last = key, interval, 0, 0.0
+        self.start_lock = Lock()
+        self.resume_at = 0.0
         self.deadline = deadline
         self.http = httpx.Client(
             timeout=90, follow_redirects=False, transport=transport
@@ -70,12 +73,14 @@ class Client:
 
     def get(self, path, params):
         for attempt in range(5):
-            if self.deadline is not None and time.monotonic() > self.deadline - 3:
-                raise APIError("budget_exhausted")
-            time.sleep(max(0, self.interval - (time.monotonic() - self.last)))
-            try:
+            with self.start_lock:
+                ready = max(self.last + self.interval, self.resume_at, time.monotonic())
+                if self.deadline is not None and ready > self.deadline - 3:
+                    raise APIError("budget_exhausted")
+                time.sleep(max(0, ready - time.monotonic()))
                 self.last = time.monotonic()
                 self.requests += 1
+            try:
                 with self.http.stream(
                     "GET",
                     API + path,
@@ -105,7 +110,8 @@ class Client:
                             and time.monotonic() + delay >= self.deadline
                         ):
                             raise APIError("budget_exhausted")
-                        time.sleep(delay)
+                        with self.start_lock:
+                            self.resume_at = max(self.resume_at, time.monotonic() + delay)
                         continue
                     if r.status_code != 200:
                         raise APIError(f"http_{r.status_code}")
@@ -231,6 +237,9 @@ class Lake:
     def download_archive(self, client, meta, fingerprint):
         """Store a new filing version in the same archive cache used by the parser."""
         body = client.archive(meta["docID"])
+        return self.store_archive(meta, fingerprint, body)
+
+    def store_archive(self, meta, fingerprint, body):
         observed = now()
         raw_path, sha = self.raw("xbrl", body, ".zip")
         metadata_path, _ = self.raw(

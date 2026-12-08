@@ -1,3 +1,6 @@
+from concurrent.futures import ThreadPoolExecutor
+from itertools import batched, islice
+
 import argparse
 import gzip
 import json
@@ -282,16 +285,10 @@ class Controller:
             emit("listing_failure", code=outcome["code"])
             return False
 
-    def process(self, work, limit, deadline=None):
-        attempts = 0
+    def pending_documents(self, work):
         for entry in work:
             m = entry["metadata"]
             doc = m["docID"]
-            if (
-                time.monotonic() > min(deadline or self.deadline, self.deadline)
-                or attempts >= limit
-            ):
-                break
             signature = digest(canonical(m))
             previous = self.lake.state["documents"].get(doc)
             if (
@@ -303,34 +300,48 @@ class Controller:
             old = self.a["doc_outcomes"].get(doc, {})
             if not can_attempt(old, signature):
                 continue
-            attempts += 1
-            try:
-                archive, _ = self.lake.download_archive(self.client, m, signature)
-                self.changes.update((archive["path"], archive["metadata_path"]))
-            except ProviderResponseError:
-                raise
-            except (
-                APIError,
-                ValueError,
-                ParseError,
-                UnicodeError,
-                httpx.HTTPError,
-            ) as exc:
-                result = classify_failure(exc, old, signature)
-                if result["status"] == "paused":
-                    self.deadline = time.monotonic()
+            yield m, signature, old
+
+    def process(self, work, limit, deadline=None):
+        attempts = 0
+        workers = int(os.environ.get("EDINET_DOWNLOAD_WORKERS", "1"))
+        if workers not in (1, 2):
+            raise ValueError("Use one or two archive downloads")
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for batch in batched(islice(self.pending_documents(work), limit), workers):
+                if time.monotonic() >= min(deadline or self.deadline, self.deadline):
                     break
-                self.a["doc_outcomes"][doc] = result
-                self.failures += 1
-                self.changes.add("state/checkpoint.json.gz")
-                emit("document_failure", code=result["code"])
-                if result["reason"] == "transient_http_or_transport_failure":
-                    self.outage = True
-                    break
-                continue
-            self.docs += 1
-            self.a["doc_outcomes"].pop(doc, None)
-            self.checkpoint()
+                futures = [pool.submit(self.client.archive, m["docID"]) for m, _, _ in batch]
+                for (m, signature, old), future in zip(batch, futures):
+                    doc = m["docID"]
+                    attempts += 1
+                    try:
+                        archive, _ = self.lake.store_archive(m, signature, future.result())
+                        self.changes.update((archive["path"], archive["metadata_path"]))
+                    except ProviderResponseError:
+                        raise
+                    except (
+                        APIError,
+                        ValueError,
+                        ParseError,
+                        UnicodeError,
+                        httpx.HTTPError,
+                    ) as exc:
+                        result = classify_failure(exc, old, signature)
+                        if result["status"] == "paused":
+                            self.deadline = time.monotonic()
+                            return attempts
+                        self.a["doc_outcomes"][doc] = result
+                        self.failures += 1
+                        self.changes.add("state/checkpoint.json.gz")
+                        emit("document_failure", code=result["code"])
+                        if result["reason"] == "transient_http_or_transport_failure":
+                            self.outage = True
+                            return attempts
+                        continue
+                    self.docs += 1
+                    self.a["doc_outcomes"].pop(doc, None)
+                    self.checkpoint()
         return attempts
 
     def backfill(self, entries, max_docs, max_days):

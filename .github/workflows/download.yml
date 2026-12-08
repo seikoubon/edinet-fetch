@@ -2,6 +2,10 @@ name: EDINET download
 on:
   workflow_dispatch:
     inputs:
+      parallel_downloads:
+        description: Allow up to two concurrent archive requests
+        type: boolean
+        default: false
       max_docs:
         description: Maximum number of new filings
         type: number
@@ -21,7 +25,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   download:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/codex/edinet-two-request-trial'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -41,6 +45,7 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           AWS_DEFAULT_REGION: auto
           AWS_EC2_METADATA_DISABLED: 'true'
+          EDINET_DOWNLOAD_WORKERS: ${{ inputs.parallel_downloads && '2' || '1' }}
           MAX_DOCS: ${{ inputs.max_docs }}
           MAX_DAYS: ${{ inputs.max_days }}
           MINUTES: ${{ inputs.minutes }}
