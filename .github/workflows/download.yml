@@ -2,6 +2,11 @@ name: EDINET download
 on:
   workflow_dispatch:
     inputs:
+      speed_trial:
+        description: Optional single speed trial
+        type: choice
+        options: [baseline, r2-16, stage-raw, edinet-3]
+        default: baseline
       eight_hours:
         description: Run once for up to eight hours across two jobs
         type: boolean
@@ -62,7 +67,9 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           AWS_DEFAULT_REGION: auto
           AWS_EC2_METADATA_DISABLED: 'true'
-          EDINET_DOWNLOAD_WORKERS: ${{ inputs.parallel_downloads && '2' || '1' }}
+          EDINET_DOWNLOAD_WORKERS: ${{ inputs.speed_trial == 'edinet-3' && '3' || inputs.parallel_downloads && '2' || '1' }}
+          EDINET_R2_UPLOAD_WORKERS: ${{ inputs.speed_trial == 'r2-16' && '16' || '8' }}
+          EDINET_STAGE_RAW: ${{ inputs.speed_trial == 'stage-raw' && 'true' || 'false' }}
           MAX_DOCS: ${{ inputs.max_docs }}
           MAX_DAYS: ${{ inputs.max_days }}
           MINUTES: ${{ inputs.minutes }}

@@ -23,12 +23,13 @@ class Storage:
         self.workers = max(
             1, min(16, int(os.environ.get("SWING_TRANSFER_WORKERS", "8")))
         )
+        self.upload_workers = min(16, max(1, int(os.environ.get('EDINET_R2_UPLOAD_WORKERS', self.workers))))
         self.s3 = client or boto3.session.Session().client(
             "s3",
             endpoint_url=os.environ.get("SWING_S3_ENDPOINT") or None,
             region_name=os.environ.get("AWS_DEFAULT_REGION", "auto"),
             config=Config(
-                max_pool_connections=self.workers,
+                max_pool_connections=max(self.workers, self.upload_workers),
                 retries={"max_attempts": 5, "mode": "standard"},
             ),
         )
@@ -44,6 +45,9 @@ class Remote(Storage):
         self.manifest = None
         self.baseline = {}
         self.uploaded = []
+        self.upload_pool = None
+        self.staged = {}
+        self.published_blob_bytes = 0
 
     def open(self):
         r = self.s3.get_object(Bucket=self.bucket, Key=self.key("latest.json"))
@@ -77,6 +81,21 @@ class Remote(Storage):
         with ThreadPoolExecutor(max_workers=self.workers) as pool:
             list(pool.map(self.fetch, paths))
 
+    def upload_blob(self, sha, path, relative):
+        body = path.read_bytes()
+        if digest(body) != sha:
+            raise ValueError("local_changed_during_publication")
+        self.s3.put_object(Bucket=self.bucket, Key=self.key("blobs/" + sha), Body=body)
+        return relative, sha, len(body)
+
+    def stage_raw(self, relative):
+        if self.upload_pool is None:
+            return
+        path = self.root / relative
+        sha = path.stem
+        if self.baseline.get(relative) != sha and sha not in self.staged:
+            self.staged[sha] = self.upload_pool.submit(self.upload_blob, sha, path, relative)
+
     def push(self, changed_paths):
         old = json.loads(self.marker.read_text())
         merged = dict(old["files"])
@@ -99,18 +118,13 @@ class Remote(Storage):
         ):
             raise ValueError("immutable_raw_replacement_rejected")
 
-        def upload(item):
-            sha, (path, relative) = item
-            body = path.read_bytes()
-            if digest(body) != sha:
-                raise ValueError("local_changed_during_publication")
-            self.s3.put_object(
-                Bucket=self.bucket, Key=self.key("blobs/" + sha), Body=body
-            )
-            return relative, sha, len(body)
-
-        with ThreadPoolExecutor(max_workers=self.workers) as pool:
-            self.uploaded = list(pool.map(upload, tasks.items()))
+        # Only publish the checkpoint after every referenced immutable blob was saved.
+        with ThreadPoolExecutor(max_workers=self.upload_workers) as pool:
+            pending = [
+                self.staged[sha] if sha in self.staged else pool.submit(self.upload_blob, sha, path, relative)
+                for sha, (path, relative) in tasks.items()
+            ]
+            self.uploaded = [future.result() for future in pending]
         snapshot = canonical({"version": 1, "created_at": now(), "files": merged})
         self.s3.put_object(
             Bucket=self.bucket,
@@ -133,5 +147,7 @@ class Remote(Storage):
         self.baseline = merged
         self.manifest = json.loads(snapshot)
         atomic(self.marker, canonical({"etag": r["ETag"], "files": merged}))
+        self.staged.clear()
+        self.published_blob_bytes += sum(item[2] for item in self.uploaded)
         self.metrics = {"files": len(tasks), "bytes": sum(x[2] for x in self.uploaded)}
         return len(tasks)

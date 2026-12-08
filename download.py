@@ -1,3 +1,4 @@
+from contextlib import ExitStack
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from itertools import islice
 
@@ -309,8 +310,8 @@ class Controller:
     def process(self, work, limit, deadline=None):
         attempts = 0
         workers = int(os.environ.get("EDINET_DOWNLOAD_WORKERS", "1"))
-        if workers not in (1, 2):
-            raise ValueError("Use one or two archive downloads")
+        if workers not in (1, 2, 3):
+            raise ValueError("Use one to three archive downloads")
         candidates = islice(self.pending_documents(work), limit)
         end = min(deadline or self.deadline, self.deadline)
         with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -356,6 +357,8 @@ class Controller:
                             return attempts
                         fill_slots()
                         continue
+                    self.remote.stage_raw(archive["path"])
+                    self.remote.stage_raw(archive["metadata_path"])
                     self.archive_bytes += len(body)
                     emit("archive_timing", seconds=round(seconds, 3), size=len(body))
                     fill_slots()
@@ -411,8 +414,10 @@ def download_batch(max_docs, max_days, minutes):
     started = time.monotonic()
     deadline = started + minutes * 60 - 30
     # A local rerun must read the latest checkpoint, never a stale file from yesterday.
-    with TemporaryDirectory(prefix="edinet-download-") as root:
+    with TemporaryDirectory(prefix="edinet-download-") as root, ExitStack() as stack:
         remote = Remote(root)
+        if os.environ.get("EDINET_STAGE_RAW") == "true":
+            remote.upload_pool = stack.enter_context(ThreadPoolExecutor(max_workers=remote.upload_workers))
         remote.open()
         lake = Lake(root)
         if not lake.state.get("historical_tse_codes"):
@@ -437,6 +442,7 @@ def download_batch(max_docs, max_days, minutes):
             failures=ctl.failures,
             requests=client.requests,
             archive_bytes=ctl.archive_bytes,
+            published_blob_bytes=remote.published_blob_bytes,
             checkpoint_seconds=round(ctl.checkpoint_seconds, 2),
             elapsed_seconds=round(time.monotonic() - started, 2),
         )
