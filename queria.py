@@ -1,6 +1,7 @@
 """Fetch Queria's processed EDINET tables for private research."""
 import argparse
 import json
+import os
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlparse
@@ -18,12 +19,15 @@ TABLES = {
 }
 
 
-def extract(root, end):
-    import duckdb
-
+def catalog_metadata():
     request = Request(API, headers={"User-Agent": "edinet-fetch (+https://github.com/seikoubon/edinet-fetch)", "Accept": "application/json"})
     with urlopen(request, timeout=30) as response:
         meta = json.load(response)
+    validate_catalog(meta)
+    return meta
+
+
+def validate_catalog(meta):
     url = meta["versioned_catalog_url"]
     parsed = urlparse(url)
     if (meta.get("visibility") != "public" or parsed.scheme != "https"
@@ -31,6 +35,34 @@ def extract(root, end):
             or not parsed.path.startswith("/datasets/queria/edinet/") or not parsed.query):
         raise ValueError("Unexpected Queria catalog")
 
+
+def check(root):
+    from storage import Storage
+
+    meta = catalog_metadata()
+    version = digest(meta["versioned_catalog_url"].encode())[:24]
+    store = Storage(root, prefix="japan-swing/queria/bulk/v1")
+    pages = store.s3.get_paginator("list_objects_v2").paginate(
+        Bucket=store.bucket, Prefix=store.key(f"{START}_")
+    )
+    published = any(
+        entry["Key"].endswith(f"/{version}/manifest.json")
+        for page in pages for entry in page.get("Contents", [])
+    )
+    if not published:
+        (root / "release.json").write_bytes(canonical(meta))
+    print(f"Queria release {version}: {'already published' if published else 'new'}")
+    if "GITHUB_OUTPUT" in os.environ:
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+            print(f"new_release={str(not published).lower()}", file=out)
+
+
+def extract(root, end, meta=None):
+    import duckdb
+
+    meta = catalog_metadata() if meta is None else meta
+    validate_catalog(meta)
+    url = meta["versioned_catalog_url"]
     observed = now()
     root.mkdir(parents=True, exist_ok=True)
     files = {}
@@ -122,10 +154,17 @@ def publish(root):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("operation", choices=["extract", "publish"])
+    parser.add_argument("operation", choices=["check", "extract", "publish"])
     parser.add_argument("directory", type=Path)
+    parser.add_argument("--release", type=Path)
     args = parser.parse_args()
-    if args.operation == "extract":
-        extract(args.directory, datetime.now(ZoneInfo("Asia/Tokyo")).date() - timedelta(days=1))
+    if args.operation == "check":
+        check(args.directory)
+    elif args.operation == "extract":
+        today = datetime.now(ZoneInfo("Asia/Tokyo")).date()
+        if args.release:
+            extract(args.directory, today, json.loads(args.release.read_bytes()))
+        else:
+            extract(args.directory, today - timedelta(days=1))
     else:
         publish(args.directory)
