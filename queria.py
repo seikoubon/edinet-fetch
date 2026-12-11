@@ -12,10 +12,31 @@ from common import canonical, digest, now
 
 API = "https://api.queria.io/v1/datasets/queria/edinet"
 START = date(2016, 11, 14)
+# Keep the v1 Parquet columns and order independent of Queria's public schema.
 TABLES = {
-    "business_results": "t.*",
-    "company_profiles": "t.doc_id, t.consolidated_subsidiaries, t.research_and_development_expenses",
-    "human_capital": "t.*",
+    "business_results": """
+        t.document_id AS doc_id, t.edinet_code, t.securities_code AS sec_code,
+        t.legal_entity_number AS corporate_number, t.filer_name, t.period_end,
+        t.year_offset, t.fiscal_year, t.net_sales, t.ordinary_income, t.profit_before_tax,
+        t.net_income, t.profit_attributable_to_owners, t.comprehensive_income,
+        t.net_assets, t.total_assets, t.capital_stock, t.total_issued_shares,
+        t.net_assets_per_share, t.basic_eps, t.diluted_eps, t.equity_to_asset_ratio,
+        t.roe, t.per, t.dividend_per_share, t.interim_dividend_per_share, t.payout_ratio,
+        t.cash_and_equivalents, t.operating_cash_flow, t.investing_cash_flow, t.financing_cash_flow
+    """,
+    "company_profiles": """
+        t.document_id AS doc_id, t.consolidated_subsidiaries, t.research_and_development_expenses
+    """,
+    "human_capital": """
+        t.document_id AS doc_id, t.edinet_code, t.securities_code AS sec_code,
+        t.legal_entity_number AS corporate_number, t.filer_name, t.period_end,
+        t.fiscal_year, t.submit_date, t.number_of_employees_consolidated, t.number_of_employees,
+        t.temporary_workers_consolidated, t.temporary_workers, t.average_age,
+        t.average_length_of_service, t.average_annual_salary, t.female_manager_ratio,
+        t.female_to_male_wage_ratio, t.female_to_male_wage_ratio_regular,
+        t.female_to_male_wage_ratio_non_regular, t.male_childcare_leave_rate,
+        t.male_childcare_leave_rate_basis, t.female_officers, t.female_officer_ratio
+    """,
 }
 
 
@@ -72,10 +93,21 @@ def extract(root, end, meta=None):
         db.execute("ATTACH 'ducklake:" + url.replace("'", "''") + "' AS edinet (READ_ONLY)")
         db.execute("""
             CREATE TEMP TABLE selected_docs AS
-            SELECT * FROM edinet.main.mart_documents
+            SELECT document_id AS doc_id, sequence_number AS seq_number, edinet_code,
+                   securities_code AS sec_code, legal_entity_number AS corporate_number,
+                   filer_name, fund_code, ordinance_code, form_code,
+                   document_type_code AS doc_type_code, document_type_name AS doc_type_name,
+                   period_start, period_end, submitted_at AS submit_datetime, submit_date,
+                   document_description AS doc_description, issuer_edinet_code, subject_edinet_code,
+                   subsidiary_edinet_code, current_report_reason, parent_document_id AS parent_doc_id,
+                   operated_at AS ope_datetime, withdrawal_status, is_withdrawn,
+                   document_info_edit_status AS doc_info_edit_status, disclosure_status,
+                   has_xbrl, has_pdf, has_attachment_document AS has_attach_doc,
+                   has_english_document AS has_english_doc, has_csv, legal_status
+            FROM edinet.filings.documents
             WHERE submit_date BETWEEN ? AND ? AND ordinance_code = '010'
-              AND doc_type_code IN ('120','130','140','150','160','170')
-              AND nullif(trim(sec_code),'') IS NOT NULL
+              AND document_type_code IN ('120','130','140','150','160','170')
+              AND nullif(trim(securities_code),'') IS NOT NULL
         """, [START, end])
         # Several source listings can refer to the same filing. Preserve all of
         # them, but join each financial observation to the filing only once.
@@ -87,13 +119,13 @@ def extract(root, end, meta=None):
                    CASE WHEN count(DISTINCT doc_type_code) = 1 THEN min(doc_type_code) END AS doc_type_code
             FROM selected_docs WHERE doc_id IS NOT NULL GROUP BY doc_id
         """)
-        queries = {"documents": "SELECT * FROM selected_docs"}
+        queries = {"documents": "FROM selected_docs"}
         for table, columns in TABLES.items():
             queries[table] = f"""
                 SELECT {columns}, d.submit_datetime AS filing_submitted_at,
                        d.sec_code AS filing_sec_code, d.doc_type_code AS filing_type
-                FROM edinet.main.mart_{table} AS t
-                JOIN filing_keys AS d USING (doc_id)
+                FROM edinet.filings.{table} AS t
+                JOIN filing_keys AS d ON t.document_id = d.doc_id
             """
         seen, unique = db.execute("SELECT count(*), count(DISTINCT doc_id) FROM selected_docs").fetchall()[0]
         print(f"Filing index: {seen} rows, {unique} distinct filings", flush=True)
