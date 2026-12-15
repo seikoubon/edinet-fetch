@@ -10,7 +10,7 @@ Actionsの「EDINET download」から手動で起動します。同時取得は1
 
 [Queria financial data](https://github.com/seikoubon/edinet-fetch/actions/workflows/queria.yml) は土日祝日を含め毎日09:37（日本時間、UTC `37 0 * * *`）に配信版を確認します。実行先は GitHub Actions の `main` です。必要な場合は同じ画面の「Run workflow」で `main` を選んで手動起動できます。
 
-定時起動は、移行前は [queria.yml](.github/workflows/queria.yml) の `schedule`、移行後は既存の Cloudflare Cron Triggers からの `workflow_dispatch` です。Cloudflare 経由の実行が正常終了したことを確認してから、GitHub 側の `schedule` を削除します。認証や権限の問題で切り替えられない場合は GitHub 側を維持します。
+定時起動には既存の Cloudflare Cron Triggers を使います。Worker が [queria.yml](.github/workflows/queria.yml) を `workflow_dispatch` で起動します。[Cloudflare 経由の試験実行](https://github.com/seikoubon/edinet-fetch/actions/runs/49592835891)で取得・抽出・保存の成功を確認した後、GitHub 側の `schedule` を削除しました。
 
 起動記録は Actions の実行履歴で確認します。重複を避けるため、受付結果が不明なときは履歴を確認してから手動起動の要否を判断します。配信版の判定に成功し、新しい版がなければ抽出と保存が省略されます。EDINET 原本の取得とは独立しています。
 
