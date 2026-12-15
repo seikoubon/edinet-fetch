@@ -8,6 +8,12 @@ Actionsの「EDINET download」から手動で起動します。同時取得は1
 
 ## Queriaの財務データ
 
-毎日09:37（日本時間）に「Queria financial data」が配信版を確認します。保存済みの版は取得をスキップします。手動でも起動できます。2016年11月14日から確認した配信版に含まれる実行日（日本時間）までの証券コード付き有報・半期報告書・四半期報告書と訂正の一覧、Queriaが提供する主要経営指標・研究開発費・連結子会社数・人的資本を取得します。Parquetと取得版・件数を含むmanifestは非公開R2の `japan-swing/queria/bulk/v1/` に保存します。同じ対象期間・同じ配信版の公開済みスナップショットを再利用します。
+[Queria financial data](https://github.com/seikoubon/edinet-fetch/actions/workflows/queria.yml) は土日祝日を含め毎日09:37（日本時間、UTC `37 0 * * *`）に配信版を確認します。実行先は GitHub Actions の `main` です。必要な場合は同じ画面の「Run workflow」で `main` を選んで手動起動できます。
+
+定時起動は、移行前は [queria.yml](.github/workflows/queria.yml) の `schedule`、移行後は既存の Cloudflare Cron Triggers からの `workflow_dispatch` です。Cloudflare 経由の実行が正常終了したことを確認してから、GitHub 側の `schedule` を削除します。認証や権限の問題で切り替えられない場合は GitHub 側を維持します。
+
+起動記録は Actions の実行履歴で確認します。重複を避けるため、受付結果が不明なときは履歴を確認してから手動起動の要否を判断します。配信版の判定に成功し、新しい版がなければ抽出と保存が省略されます。EDINET 原本の取得とは独立しています。
+
+2016年11月14日から確認した配信版に含まれる実行日（日本時間）までの証券コード付き有報・半期報告書・四半期報告書と訂正の一覧、Queriaが提供する主要経営指標・研究開発費・連結子会社数・人的資本を取得します。Parquetと取得版・件数を含むmanifestは非公開R2の `japan-swing/queria/bulk/v1/` に保存します。同じ対象期間・同じ配信版の公開済みスナップショットを再利用します。
 
 出典は金融庁EDINET、加工は[Queria](https://queria.io/datasets/queria/edinet)です。提出書類の一覧と財務数値の収録範囲は異なります。欠損はそのまま保持します。過去の戦略検証では書類の提出日時と訂正履歴を確認してください。
