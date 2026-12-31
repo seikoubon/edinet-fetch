@@ -2,15 +2,17 @@
 import argparse
 import json
 import os
+import re
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
 
 from common import canonical, digest, now
 
 API = "https://api.queria.io/v1/datasets/queria/edinet"
+CATALOG_BASE = "https://data.queria.io/datasets/queria/edinet/"
+VERSION = r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}"
 START = date(2016, 11, 14)
 # Keep the v1 Parquet columns and order independent of Queria's public schema.
 TABLES = {
@@ -49,12 +51,14 @@ def catalog_metadata():
 
 
 def validate_catalog(meta):
-    url = meta["versioned_catalog_url"]
-    parsed = urlparse(url)
-    if (meta.get("visibility") != "public" or parsed.scheme != "https"
-            or parsed.netloc != "data.queria.io"
-            or not parsed.path.startswith("/datasets/queria/edinet/") or not parsed.query):
-        raise ValueError("Unexpected Queria catalog")
+    # Pin the check and all table reads to one public EDINET release.
+    url = meta.get("versioned_catalog_url")
+    if meta.get("visibility") == "public" and isinstance(url, str):
+        if re.fullmatch(re.escape(CATALOG_BASE + "rest/") + VERSION, url):
+            return "iceberg"
+        if re.fullmatch(re.escape(CATALOG_BASE + "metadata.db?v=") + VERSION, url):
+            return "ducklake"
+    raise ValueError("Unexpected Queria catalog")
 
 
 def check(root):
@@ -82,15 +86,20 @@ def extract(root, end, meta=None):
     import duckdb
 
     meta = catalog_metadata() if meta is None else meta
-    validate_catalog(meta)
+    backend = validate_catalog(meta)
     url = meta["versioned_catalog_url"]
     observed = now()
     root.mkdir(parents=True, exist_ok=True)
     files = {}
     with duckdb.connect(config={"threads": 1, "memory_limit": "2GB"}) as db:
-        db.execute("INSTALL ducklake; LOAD ducklake; INSTALL httpfs; LOAD httpfs")
+        db.execute("INSTALL httpfs; LOAD httpfs")
+        db.execute(f"INSTALL {backend}; LOAD {backend}")
         db.execute("SET http_timeout=60; SET http_retries=1")
-        db.execute("ATTACH 'ducklake:" + url.replace("'", "''") + "' AS edinet (READ_ONLY)")
+        if backend == "iceberg":
+            db.execute(f"ATTACH '' AS edinet (TYPE iceberg, ENDPOINT '{url}', "
+                       "AUTHORIZATION_TYPE 'none', READ_ONLY)")
+        else:
+            db.execute(f"ATTACH 'ducklake:{url}' AS edinet (READ_ONLY)")
         db.execute("""
             CREATE TEMP TABLE selected_docs AS
             SELECT document_id AS doc_id, sequence_number AS seq_number, edinet_code,
